@@ -64,6 +64,18 @@ public final class BurpBrowser {
         public boolean windowMode;
     }
 
+    /** Navigation request options shared by page mode and window mode. */
+    public static final class NavOpts {
+        public String method = "GET";
+        public byte[] body; // null = no body; only allowed for non-GET/HEAD
+        public Map<String, String> headers = new LinkedHashMap<>();
+        public Map<String, String> cookies = new LinkedHashMap<>();
+
+        public boolean isGet() {
+            return method == null || method.trim().isEmpty() || "GET".equalsIgnoreCase(method.trim());
+        }
+    }
+
     public static final String SCREEN_PERMISSION_HINT =
             "窗口级浏览器截图需要 macOS「屏幕录制」权限：打开 系统设置 → 隐私与安全性 → 录屏与系统录音，"
                     + "勾选运行 Burp 的应用（Burp Suite Professional；若 Burp 从终端/Claude 启动则勾选对应终端应用），然后重启该应用再试；"
@@ -245,6 +257,12 @@ public final class BurpBrowser {
             }
         }
 
+        /** Sends a CDP command without waiting for its response (late responses are dropped by call()). */
+        void send(String method, Map<String, Object> params) throws IOException {
+            int id = ++nextId;
+            ws.sendText(Json.stringify(Json.obj("id", id, "method", method, "params", params == null ? Json.obj() : params)));
+        }
+
         /** Returns the next queued/incoming event, or null if none arrives within timeoutMs. */
         Map<String, Object> nextEvent(int timeoutMs) throws IOException {
             if (!events.isEmpty()) return events.pollFirst();
@@ -313,9 +331,122 @@ public final class BurpBrowser {
         }
     }
 
+    // ------------------------------------------------------------------ navigation (shared by both modes)
+
+    private static String urlOrigin(String url) {
+        try {
+            java.net.URI u = java.net.URI.create(url);
+            String scheme = u.getScheme() == null ? "http" : u.getScheme();
+            String host = u.getHost();
+            if (host == null) return url;
+            int port = u.getPort();
+            return scheme + "://" + host + (port > 0 ? ":" + port : "");
+        } catch (Exception e) {
+            return url;
+        }
+    }
+
+    /**
+     * Prepares the navigation request (before Page.navigate) for both capture modes:
+     *  - cookies are stored in the browser cookie jar for the target origin (Network.setCookie);
+     *  - GET: custom headers go through Network.setExtraHTTPHeaders, then plain Page.navigate;
+     *  - non-GET (POST/PUT/PATCH/DELETE/...): CDP has no "navigate with body" call, so enable the
+     *    Fetch domain at Request stage and rewrite the document request when it is paused
+     *    (see handleFetchPaused): real method + postData + merged headers, then continue it.
+     */
+    private static void prepareNavigation(Cdp cdp, String url, NavOpts nav) throws Exception {
+        cdp.call("Network.enable", null, 5000);
+        Map<String, String> headers = new LinkedHashMap<>();
+        if (nav != null && nav.headers != null) headers.putAll(nav.headers);
+        if (nav != null && nav.cookies != null && !nav.cookies.isEmpty()) {
+            String origin = urlOrigin(url);
+            StringBuilder fallback = new StringBuilder();
+            int failed = 0;
+            for (Map.Entry<String, String> c : nav.cookies.entrySet()) {
+                String val = c.getValue() == null ? "" : c.getValue();
+                Map<String, Object> p = Json.obj("name", c.getKey(), "value", val, "url", origin, "path", "/");
+                try {
+                    cdp.call("Network.setCookie", p, 5000);
+                } catch (Exception e) {
+                    failed++;
+                    if (fallback.length() > 0) fallback.append("; ");
+                    fallback.append(c.getKey()).append('=').append(val);
+                }
+            }
+            if (failed > 0) {
+                boolean hasCookie = false;
+                for (String k : headers.keySet()) if ("cookie".equalsIgnoreCase(k)) hasCookie = true;
+                if (!hasCookie) headers.put("Cookie", fallback.toString());
+            }
+        }
+        if (nav == null || nav.isGet()) {
+            if (!headers.isEmpty()) {
+                Map<String, Object> h = new LinkedHashMap<>();
+                h.putAll(headers);
+                cdp.call("Network.setExtraHTTPHeaders", Json.obj("headers", h), 5000);
+            }
+            return;
+        }
+        // Keep the effective headers on nav so handleFetchPaused can merge them into the paused request.
+        if (nav.headers == null) nav.headers = new LinkedHashMap<>();
+        nav.headers.clear();
+        nav.headers.putAll(headers);
+        Map<String, Object> pattern = Json.obj("urlPattern", "*", "requestStage", "Request");
+        cdp.call("Fetch.enable", Json.obj("patterns", java.util.Arrays.asList(pattern)), 5000);
+    }
+
+    /**
+     * Handles a Fetch.requestPaused event: continues non-document requests untouched; for the
+     * document navigation request of a non-GET navigation, continues it with the configured method,
+     * body (base64 postData) and merged headers. Returns true if it was the document request.
+     */
+    private static boolean handleFetchPaused(Cdp cdp, Map<String, Object> ev, NavOpts nav) throws IOException {
+        Map<String, Object> p = Json.optObj(ev, "params");
+        if (p == null) return false;
+        String requestId = Json.str(p, "requestId", null);
+        if (requestId == null) return false;
+        Map<String, Object> req = Json.optObj(p, "request");
+        String resourceType = Json.str(p, "resourceType", "");
+        String reqUrl = req == null ? "" : Json.str(req, "url", "");
+        boolean isDoc = "Document".equalsIgnoreCase(resourceType) && (reqUrl.startsWith("http://") || reqUrl.startsWith("https://"));
+        Map<String, Object> cont = new LinkedHashMap<>();
+        cont.put("requestId", requestId);
+        if (isDoc && nav != null && !nav.isGet()) {
+            // Merge original request headers with custom headers (case-insensitive override).
+            LinkedHashMap<String, String[]> merged = new LinkedHashMap<>(); // lower name -> {name, value}
+            Map<String, Object> orig = req == null ? null : Json.optObj(req, "headers");
+            if (orig != null) {
+                for (Map.Entry<String, Object> e : orig.entrySet()) {
+                    String k = e.getKey();
+                    if (e.getValue() == null || k.startsWith(":")) continue;
+                    if ("content-length".equalsIgnoreCase(k)) continue; // recomputed from postData below
+                    merged.put(k.toLowerCase(Locale.ROOT), new String[]{k, String.valueOf(e.getValue())});
+                }
+            }
+            if (nav.headers != null) {
+                for (Map.Entry<String, String> e : nav.headers.entrySet()) {
+                    if (e.getValue() == null) continue;
+                    if ("content-length".equalsIgnoreCase(e.getKey())) continue;
+                    merged.put(e.getKey().toLowerCase(Locale.ROOT), new String[]{e.getKey(), e.getValue()});
+                }
+            }
+            // NOTE: Content-Length must NOT be set here — Chrome rejects it as an unsafe header;
+            // it is derived automatically from postData when the request is sent.
+            List<Object> hdrList = new ArrayList<>();
+            for (String[] kv : merged.values()) hdrList.add(Json.obj("name", kv[0], "value", kv[1]));
+            cont.put("method", nav.method.trim().toUpperCase(Locale.ROOT));
+            if (nav.body != null && nav.body.length > 0) {
+                cont.put("postData", Base64.getEncoder().encodeToString(nav.body));
+            }
+            cont.put("headers", hdrList);
+        }
+        cdp.call("Fetch.continueRequest", cont, 8000);
+        return isDoc;
+    }
+
     // ------------------------------------------------------------------ capture
 
-    public Result capture(String url, int width, int height, double dsf, boolean fullPage, long settleMs, long timeoutMs, Map<String, String> extraHeaders) throws Exception {
+    public Result capture(String url, int width, int height, double dsf, boolean fullPage, long settleMs, long timeoutMs, NavOpts nav) throws Exception {
         long t0 = System.currentTimeMillis();
         String bin = findChromiumBinary();
         if (bin == null) {
@@ -425,22 +556,38 @@ public final class BurpBrowser {
 
             cdp.call("Page.enable", null, 5000);
             cdp.call("Runtime.enable", null, 5000);
-            if (extraHeaders != null && !extraHeaders.isEmpty()) {
-                cdp.call("Network.enable", null, 5000);
-                Map<String, Object> h = new LinkedHashMap<>();
-                h.putAll(extraHeaders);
-                cdp.call("Network.setExtraHTTPHeaders", Json.obj("headers", h), 5000);
-            }
+            prepareNavigation(cdp, url, nav);
             cdp.call("Emulation.setDeviceMetricsOverride",
                     Json.obj("width", width, "height", height, "deviceScaleFactor", dsf, "mobile", false), 5000);
-            cdp.call("Page.navigate", Json.obj("url", url), 8000);
+            if (nav != null && !nav.isGet()) {
+                // Non-GET: the document request is paused by Fetch, so Page.navigate's response only
+                // arrives after we continue it. Send it fire-and-forget and let the event loop below
+                // handle Fetch.requestPaused -> Fetch.continueRequest.
+                cdp.send("Page.navigate", Json.obj("url", url));
+            } else {
+                cdp.call("Page.navigate", Json.obj("url", url), 8000);
+            }
 
             boolean loaded = false;
+            boolean fetchResolved = nav == null || nav.isGet();
             long loadDeadline = System.currentTimeMillis() + timeoutMs;
             while (System.currentTimeMillis() < loadDeadline) {
                 Map<String, Object> ev = cdp.nextEvent(200);
                 if (ev == null) {
                     if (!proc.isAlive()) break;
+                    continue;
+                }
+                if ("Fetch.requestPaused".equals(ev.get("method"))) {
+                    if (!fetchResolved) {
+                        try {
+                            if (handleFetchPaused(cdp, ev, nav)) {
+                                fetchResolved = true;
+                                try { cdp.call("Fetch.disable", null, 5000); } catch (Exception ignored) {}
+                            }
+                        } catch (Exception e) {
+                            throw new IllegalStateException("POST 导航请求改写失败: " + e.getMessage());
+                        }
+                    }
                     continue;
                 }
                 handleEvent(cdp, ev, result);
@@ -449,7 +596,19 @@ public final class BurpBrowser {
             long settleEnd = System.currentTimeMillis() + Math.max(0, settleMs);
             while (System.currentTimeMillis() < settleEnd) {
                 Map<String, Object> ev = cdp.nextEvent(100);
-                if (ev != null) handleEvent(cdp, ev, result);
+                if (ev == null) continue;
+                if ("Fetch.requestPaused".equals(ev.get("method"))) {
+                    if (!fetchResolved) {
+                        try {
+                            if (handleFetchPaused(cdp, ev, nav)) {
+                                fetchResolved = true;
+                                try { cdp.call("Fetch.disable", null, 5000); } catch (Exception ignored) {}
+                            }
+                        } catch (Exception ignored) {}
+                    }
+                    continue;
+                }
+                handleEvent(cdp, ev, result);
             }
             if (!loaded) {
                 throw new IllegalStateException("页面加载超时（" + timeoutMs + " ms）。若 Burp 代理开启了拦截（Intercept），请先关闭拦截；也可能是目标不可达。");
@@ -513,7 +672,7 @@ public final class BurpBrowser {
      * navigates via CDP, then captures the actual macOS window (and any JS dialog window) with
      * `screencapture -l<windowid>` located through CoreGraphics. Requires Screen Recording permission.
      */
-    public Result captureWindow(String url, int winW, int winH, long settleMs, long timeoutMs, Map<String, String> extraHeaders) throws Exception {
+    public Result captureWindow(String url, int winW, int winH, long settleMs, long timeoutMs, NavOpts nav) throws Exception {
         long t0 = System.currentTimeMillis();
         if (!MacWindows.available()) {
             throw new IllegalStateException("窗口级浏览器截图目前仅支持 macOS（依赖 CoreGraphics 与 screencapture）；可传 mode:\"page\" 获取纯页面截图。");
@@ -616,17 +775,19 @@ public final class BurpBrowser {
             cdp.call("Page.enable", null, 5000);
             cdp.call("Runtime.enable", null, 5000);
             try { cdp.call("Page.bringToFront", null, 3000); } catch (Exception ignored) {}
-            if (extraHeaders != null && !extraHeaders.isEmpty()) {
-                cdp.call("Network.enable", null, 5000);
-                Map<String, Object> h = new LinkedHashMap<>();
-                h.putAll(extraHeaders);
-                cdp.call("Network.setExtraHTTPHeaders", Json.obj("headers", h), 5000);
+            prepareNavigation(cdp, url, nav);
+            if (nav != null && !nav.isGet()) {
+                // Non-GET: paused by Fetch — don't wait for Page.navigate's response, handle
+                // Fetch.requestPaused in the event loop below.
+                cdp.send("Page.navigate", Json.obj("url", url));
+            } else {
+                cdp.call("Page.navigate", Json.obj("url", url), 8000);
             }
-            cdp.call("Page.navigate", Json.obj("url", url), 8000);
 
             byte[] dialogShot = null;
             String captureError = null;
             boolean loaded = false;
+            boolean fetchResolved = nav == null || nav.isGet();
             long loadDeadline = System.currentTimeMillis() + timeoutMs;
             while (System.currentTimeMillis() < loadDeadline) {
                 Map<String, Object> ev = cdp.nextEvent(200);
@@ -634,7 +795,21 @@ public final class BurpBrowser {
                     if (!proc.isAlive()) break;
                     continue;
                 }
-                if ("Page.javascriptDialogOpening".equals(Json.str(ev, "method", ""))) {
+                String evMethod = Json.str(ev, "method", "");
+                if ("Fetch.requestPaused".equals(evMethod)) {
+                    if (!fetchResolved) {
+                        try {
+                            if (handleFetchPaused(cdp, ev, nav)) {
+                                fetchResolved = true;
+                                try { cdp.call("Fetch.disable", null, 5000); } catch (Exception ignored) {}
+                            }
+                        } catch (Exception e) {
+                            throw new IllegalStateException("非 GET 导航请求改写失败: " + e.getMessage());
+                        }
+                    }
+                    continue;
+                }
+                if ("Page.javascriptDialogOpening".equals(evMethod)) {
                     recordDialog(ev, result);
                     try {
                         byte[] shot = captureDialogState(proc, cdp, tmp);
@@ -645,12 +820,23 @@ public final class BurpBrowser {
                     try { cdp.call("Page.handleJavaScriptDialog", Json.obj("accept", true), 5000); } catch (Exception ignored) {}
                     continue;
                 }
-                if ("Page.loadEventFired".equals(Json.str(ev, "method", ""))) { loaded = true; break; }
+                if ("Page.loadEventFired".equals(evMethod)) { loaded = true; break; }
             }
             long settleEnd = System.currentTimeMillis() + Math.max(0, settleMs);
             while (System.currentTimeMillis() < settleEnd) {
                 Map<String, Object> ev = cdp.nextEvent(100);
                 if (ev == null) continue;
+                if ("Fetch.requestPaused".equals(ev.get("method"))) {
+                    if (!fetchResolved) {
+                        try {
+                            if (handleFetchPaused(cdp, ev, nav)) {
+                                fetchResolved = true;
+                                try { cdp.call("Fetch.disable", null, 5000); } catch (Exception ignored) {}
+                            }
+                        } catch (Exception ignored) {}
+                    }
+                    continue;
+                }
                 if ("Page.javascriptDialogOpening".equals(Json.str(ev, "method", ""))) {
                     recordDialog(ev, result);
                     try {

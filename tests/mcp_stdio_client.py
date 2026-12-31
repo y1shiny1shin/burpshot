@@ -134,7 +134,13 @@ def main():
         # pick the first listed (newest) item's index dynamically; remember the smoke test
         # generates proxied traffic itself when run via run_smoke.sh? (it may be empty -> expect an error)
         htext = "\n".join(it.get("text", "") for it in hres.get("result", {}).get("content", []) if it.get("type") == "text")
-        m = re.search(r"index=(\d+)", htext)
+        # skip favicon.ico rows: Burp's HTTP history view filter hides them, so they are not selectable
+        m = None
+        for line in htext.splitlines():
+            mm = re.search(r"index=(\d+)", line)
+            if mm and "favicon.ico" not in line:
+                m = mm
+                break
         if m:
             show_result(c.call("burp_http_history", {"action": "select", "index": int(m.group(1))}))
         else:

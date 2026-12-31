@@ -1,5 +1,17 @@
 # 更新记录
 
+## v0.6.0（2026-12-31）
+
+- **所有操作全局串行执行**：新增全局公平锁（`BurpShotApi.OPS_LOCK`），所有 MCP 工具调用和 REST 操作接口一次只执行一个，并发请求自动排队；避免并行调用互相切换 Burp 当前工具页 / Repeater 标签页 / 编辑器滚动位置，导致截错图或返回别的标签页的响应（`/mcp`、`/sse` 长连接与 `/ping` 不占锁，`/sse` 仅 `/messages` 里的工具调用加锁）
+  - `burp_status` 增加「串行执行」信息与历史最大并发数（`ops_max_concurrent`，串行下恒为 1）
+- **`burp_browser_screenshot` 支持 POST 等方法、请求体、Cookie 和自定义请求头**
+  - 新增 `method`（GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS，默认 GET）、`body`（字符串原样发送；对象/数组序列化为 JSON 并自动补 `Content-Type: application/json`）、`body_base64`、`cookies`（`"a=1; b=2"` 字符串、`{"a":"1"}` 对象或 `["a=1"]` 列表）
+  - Cookie 通过 `Network.setCookie` 按目标 URL origin 写入浏览器 Cookie 存储；GET 自定义头走 `Network.setExtraHTTPHeaders`
+  - 非 GET 导航：CDP 没有带 body 的导航接口，改为 `Fetch` 域名在 Request 阶段拦截文档请求，用 `Fetch.continueRequest` 改写为真实 method + postData(base64) + 合并后的请求头（原请求头 + 自定义头；Content-Length 被 Chrome 禁止手工设置，由 postData 自动计算）；`Page.navigate` 改为不等待响应发送，避免被暂停的请求卡住；window / page 两种模式共用同一套导航逻辑
+  - GET/HEAD 带 body、不支持的 method 返回明确错误；结果文本新增「请求: POST | body N 字节 | cookies N 个（名称）| 自定义请求头 N 个（名称）」行
+- 测试：`tests/browser_test.py` 新增 16 项 POST/Cookie/自定义头断言（`tests/local_target.py` 新增 `/last_post` 返回最近一次请求的 method/path/body/headers）；新增 `tests/concurrency_test.py`（9 项：并发 3 个 Repeater 发送 + status + ui + 截图，校验各自响应不串、历史最大并发为 1）；冒烟客户端选历史条目时跳过 favicon.ico（Burp 历史表格默认隐藏该行，不可选中）
+- 回归（隔离测试实例）：transport 27/27、browser 31/31、editor_scroll 34/34、concurrency 9/9、stdio 冒烟通过
+
 ## v0.5.1（2026-12-31）
 
 - `burp_editor_scroll` 关键词匹配返回的 `snippet` 改为**以匹配为中心**截取上下文（超长单行里不再只能看到行首）

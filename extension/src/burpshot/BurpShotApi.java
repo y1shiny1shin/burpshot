@@ -29,8 +29,39 @@ import java.util.Map;
  *       /status /ui/* /http/send /repeater/send /screenshot /history* /ping
  */
 public final class BurpShotApi implements MiniHttpServer.Handler {
-    public static final String VERSION = "0.5.1";
+    public static final String VERSION = "0.6.0";
     private static final String[] SUPPORTED_PROTOCOLS = {"2025-06-18", "2025-03-26", "2024-11-05"};
+
+    /**
+     * Global operations lock: every Burp-touching operation (all MCP tools + REST helpers) runs
+     * strictly one at a time. Burp's UI state (selected tool / Repeater tab / editor scroll /
+     * HTTP history row) and the browser windows are shared mutable resources — if two calls ran
+     * in parallel they would steal focus from each other and screenshots could show the wrong
+     * request/tab ("串图"). Fair lock so waiting calls run in arrival order.
+     */
+    public static final java.util.concurrent.locks.ReentrantLock OPS_LOCK =
+            new java.util.concurrent.locks.ReentrantLock(true);
+    private static final java.util.concurrent.atomic.AtomicInteger OPS_ACTIVE =
+            new java.util.concurrent.atomic.AtomicInteger();
+    private static final java.util.concurrent.atomic.AtomicInteger OPS_MAX_CONCURRENT =
+            new java.util.concurrent.atomic.AtomicInteger();
+
+    /** Acquires the global ops lock (must be paired with {@link #unlockOps()} in finally). */
+    public static void lockOps() {
+        OPS_LOCK.lock();
+        // Reentrant holds (e.g. /mcp request -> tools/call) count as the same operation.
+        if (OPS_LOCK.getHoldCount() == 1) {
+            int cur = OPS_ACTIVE.incrementAndGet();
+            OPS_MAX_CONCURRENT.accumulateAndGet(cur, Math::max);
+        }
+    }
+
+    public static void unlockOps() {
+        if (OPS_LOCK.getHoldCount() == 1) {
+            OPS_ACTIVE.decrementAndGet();
+        }
+        OPS_LOCK.unlock();
+    }
 
     public static final String INSTRUCTIONS =
             "BurpShot 让你像人一样操作 Burp Suite 并留下真实证明截图："
@@ -60,6 +91,20 @@ public final class BurpShotApi implements MiniHttpServer.Handler {
     @Override
     public MiniHttpServer.Response handle(MiniHttpServer.Request req) throws Exception {
         String p = req.path;
+        // MCP protocol endpoints serialize at the tool-call level (McpTools.call via lockOps);
+        // /sse is a long-lived streaming connection and must never hold the ops lock.
+        if ("/mcp".equals(p) || "/".equals(p) || "/sse".equals(p) || "/messages".equals(p) || "/ping".equals(p)) {
+            return route(req, p);
+        }
+        lockOps();
+        try {
+            return route(req, p);
+        } finally {
+            unlockOps();
+        }
+    }
+
+    private MiniHttpServer.Response route(MiniHttpServer.Request req, String p) throws Exception {
         switch (p) {
             // ---- MCP protocol endpoints ------------------------------------------------
             case "/mcp":
@@ -80,7 +125,7 @@ public final class BurpShotApi implements MiniHttpServer.Handler {
                 if ("POST".equals(req.method)) return mcpHttp.postLegacy(req);
                 return McpHttpTransport.methodNotAllowed("POST");
 
-            // ---- REST helpers ----------------------------------------------------------
+            // ---- REST helpers (all serialized by handle()) ------------------------------
             case "/ping": return MiniHttpServer.Response.ok(Json.obj("ok", true, "pong", true));
             case "/status": return MiniHttpServer.Response.ok(doStatus());
             case "/ui/tabs": return MiniHttpServer.Response.ok(swing.toolTabsInfo());
@@ -184,6 +229,9 @@ public final class BurpShotApi implements MiniHttpServer.Handler {
         out.put("mcp_http", "http://127.0.0.1:" + port + "/mcp");
         out.put("mcp_sse", "http://127.0.0.1:" + port + "/sse");
         out.put("open_sse_sessions", mcpHttp.openSseSessions());
+        out.put("serialized", true);
+        out.put("ops_active", OPS_ACTIVE.get());
+        out.put("ops_max_concurrent", OPS_MAX_CONCURRENT.get());
         try { out.put("burp_version", String.valueOf(api.burpSuite().version())); } catch (Throwable t) { out.put("burp_version", null); }
         try { out.put("burp_edition", String.valueOf(api.burpSuite().version().edition())); } catch (Throwable t) { out.put("burp_edition", null); }
         try { out.put("frame", swing.frameInfo()); } catch (Exception e) { out.put("frame", Json.obj("error", String.valueOf(e.getMessage()))); }

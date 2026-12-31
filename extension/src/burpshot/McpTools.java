@@ -71,6 +71,10 @@ public final class McpTools {
     public ToolResult call(String name, Map<String, Object> args) {
         if (args == null) args = new LinkedHashMap<>();
         if (name == null) return ToolResult.error("未知工具: null");
+        // All tool calls are globally serialized: Burp UI state / screenshots / browser windows
+        // are shared, so two concurrent calls would interleave and screenshots could capture the
+        // wrong request or tab. Concurrent calls simply queue here and run one at a time.
+        BurpShotApi.lockOps();
         try {
             switch (name) {
                 case "burp_status": return ToolResult.text(toolStatus(args));
@@ -87,6 +91,8 @@ public final class McpTools {
             return ToolResult.error("BurpShot 错误: " + e.getMessage());
         } catch (Exception e) {
             return ToolResult.error("BurpShot 内部错误: " + e.getClass().getSimpleName() + ": " + e.getMessage());
+        } finally {
+            BurpShotApi.unlockOps();
         }
     }
 
@@ -193,6 +199,50 @@ public final class McpTools {
             throw new IllegalArgumentException("headers 必须是对象或 'Name: Value' 列表");
         }
         return out;
+    }
+
+    /** Normalizes cookies: "a=1; b=2" string, {"a":"1"} object, or ["a=1", ...] / [["a","1"]] list. */
+    static Map<String, String> normalizeCookies(Object c) {
+        Map<String, String> out = new LinkedHashMap<>();
+        if (c == null) return out;
+        if (c instanceof Map) {
+            for (Map.Entry<?, ?> e : ((Map<?, ?>) c).entrySet()) {
+                if (e.getValue() == null) continue;
+                out.put(String.valueOf(e.getKey()).trim(), String.valueOf(e.getValue()));
+            }
+        } else if (c instanceof String) {
+            addCookiePairs(out, (String) c);
+        } else if (c instanceof List) {
+            for (Object o : (List<?>) c) {
+                if (o instanceof String) {
+                    addCookiePairs(out, (String) o);
+                } else if (o instanceof List && ((List<?>) o).size() == 2) {
+                    List<?> l = (List<?>) o;
+                    out.put(String.valueOf(l.get(0)).trim(), String.valueOf(l.get(1)));
+                } else if (o instanceof Map) {
+                    for (Map.Entry<?, ?> e : ((Map<?, ?>) o).entrySet()) {
+                        if (e.getValue() != null) out.put(String.valueOf(e.getKey()).trim(), String.valueOf(e.getValue()));
+                    }
+                } else {
+                    throw new IllegalArgumentException("cookies 列表项格式应为 'name=value'、{name: value} 或 [name, value]");
+                }
+            }
+        } else {
+            throw new IllegalArgumentException("cookies 格式应为 \"a=1; b=2\" 字符串、{\"a\":\"1\"} 对象或 [\"a=1\", ...] 列表");
+        }
+        return out;
+    }
+
+    private static void addCookiePairs(Map<String, String> out, String s) {
+        String str = s.trim();
+        if (str.regionMatches(true, 0, "cookie:", 0, 7)) str = str.substring(7).trim();
+        for (String part : str.split(";")) {
+            String p = part.trim();
+            if (p.isEmpty()) continue;
+            int eq = p.indexOf('=');
+            if (eq <= 0) throw new IllegalArgumentException("cookie 格式应为 name=value: " + p);
+            out.put(p.substring(0, eq).trim(), p.substring(eq + 1).trim());
+        }
     }
 
     /** Builds the extension payload {"raw", "service"|"secure", "body_base64"?} from MCP tool args. */
@@ -382,6 +432,8 @@ public final class McpTools {
             }
         } catch (Exception ignored) {}
         sb.append("MCP 端点: http://127.0.0.1:").append(s(d.get("port"))).append("/mcp (Streamable HTTP)  |  /sse (legacy SSE)\n");
+        sb.append("串行执行: 是（所有工具调用全局排队串行执行，避免并行操作串图；正在执行 ").append(s(d.get("ops_active")))
+                .append("，历史最大并发 ").append(s(d.get("ops_max_concurrent"))).append("）\n");
         sb.append("截图说明: 截图由 Burp 进程内 Swing 组件树离屏渲染，窗口在后台/被遮挡/最小化均可截图。");
         return sb.toString();
     }
@@ -546,13 +598,48 @@ public final class McpTools {
         boolean returnImage = Json.bool(args, "return_image", true);
         String savePath = Json.str(args, "save_path", null);
         String label = Json.str(args, "label", null);
-        Map<String, String> extraHeaders = new LinkedHashMap<>();
-        Map<String, Object> hm = Json.optObj(args, "headers");
-        if (hm != null) for (Map.Entry<String, Object> e : hm.entrySet()) if (e.getValue() != null) extraHeaders.put(e.getKey(), String.valueOf(e.getValue()));
+
+        // ---- navigation request: method / body / headers / cookies --------------------
+        String method = Json.str(args, "method", "GET").trim().toUpperCase(Locale.ROOT);
+        if (method.isEmpty()) method = "GET";
+        switch (method) {
+            case "GET": case "POST": case "PUT": case "PATCH": case "DELETE": case "HEAD": case "OPTIONS":
+                break;
+            default:
+                throw new IllegalArgumentException("不支持的 method: " + method + "（可用 GET / POST / PUT / PATCH / DELETE / HEAD / OPTIONS）");
+        }
+        BurpBrowser.NavOpts nav = new BurpBrowser.NavOpts();
+        nav.method = method;
+        for (String[] kv : normalizeHeaders(args.get("headers"))) nav.headers.put(kv[0], kv[1]);
+        nav.cookies.putAll(normalizeCookies(args.get("cookies")));
+        String bodyB64 = Json.str(args, "body_base64", null);
+        boolean jsonBody = false;
+        if (bodyB64 != null && !bodyB64.trim().isEmpty()) {
+            try { nav.body = Base64.getDecoder().decode(bodyB64.trim()); }
+            catch (IllegalArgumentException e) { throw new IllegalArgumentException("body_base64 不是合法的 base64"); }
+        } else {
+            Object body = args.get("body");
+            if (body != null) {
+                if (body instanceof String) {
+                    nav.body = ((String) body).getBytes(StandardCharsets.UTF_8);
+                } else {
+                    nav.body = Json.stringify(body).getBytes(StandardCharsets.UTF_8);
+                    jsonBody = true;
+                }
+            }
+        }
+        if (jsonBody) {
+            boolean hasCt = false;
+            for (String k : nav.headers.keySet()) if ("content-type".equalsIgnoreCase(k)) hasCt = true;
+            if (!hasCt) nav.headers.put("Content-Type", "application/json");
+        }
+        if (nav.body != null && ("GET".equals(method) || "HEAD".equals(method))) {
+            throw new IllegalArgumentException("浏览器导航的 " + method + " 请求不能携带 body；请用 method=POST/PUT/PATCH/DELETE");
+        }
 
         BurpBrowser.Result r = windowMode
-                ? browser.captureWindow(url, width, height, settleMs, timeoutMs, extraHeaders)
-                : browser.capture(url, width, height, dsf, fullPage, settleMs, timeoutMs, extraHeaders);
+                ? browser.captureWindow(url, width, height, settleMs, timeoutMs, nav)
+                : browser.capture(url, width, height, dsf, fullPage, settleMs, timeoutMs, nav);
         byte[] png = r.png;
         int w = r.width, h = r.height;
         if (maxWidth > 0 && w > maxWidth) {
@@ -566,6 +653,11 @@ public final class McpTools {
         sb.append("  模式: ").append(windowMode
                 ? "window（Burp 自带 Chromium 可见窗口 + macOS 窗口级截图：包含标签栏、地址栏等真实浏览器外框）"
                 : "page（Burp 自带 Chromium 无头模式 + CDP 截图：仅页面区域，不含地址栏）").append("\n");
+        sb.append("  请求: ").append(nav.method);
+        if (nav.body != null) sb.append(" | body ").append(nav.body.length).append(" 字节");
+        if (!nav.cookies.isEmpty()) sb.append(" | cookies ").append(nav.cookies.size()).append(" 个（").append(String.join(", ", nav.cookies.keySet())).append("）");
+        if (!nav.headers.isEmpty()) sb.append(" | 自定义请求头 ").append(nav.headers.size()).append(" 个（").append(String.join(", ", nav.headers.keySet())).append("）");
+        sb.append("\n");
         sb.append("  输出 ").append(w).append("x").append(h).append(" px | ")
                 .append(String.format(Locale.ROOT, "%.1f", png.length / 1024.0)).append(" KB | 用时 ").append(r.elapsedMs).append(" ms\n");
         sb.append("  页面标题: ").append(r.title.isEmpty() ? "(无)" : r.title).append("\n");
@@ -854,15 +946,14 @@ public final class McpTools {
 
         tools.add(Json.obj(
                 "name", "burp_browser_screenshot",
-                "description", "用 Burp 自带的 Chromium（burpbrowser，与 Burp 内置浏览器同一套引擎/二进制）打开指定 URL 并截取真实渲染的页面 PNG，自动走 Burp 正在运行的代理监听器（页面请求会进入 Burp HTTP 历史）。两种模式：mode=\"window\"（默认）——以可见窗口启动 Chromium（有标签栏和地址栏，和真实浏览器一样），导航后用 macOS 窗口级截图（screencapture -l，经 CoreGraphics 定位窗口）截取整个浏览器窗口，含地址栏/标签栏/页面；若页面弹出 alert/confirm/prompt，会在弹窗出现时把主窗口拉前、等弹窗绘制完成后用 screencapture 对主窗口所在屏幕区域做系统级合成截图（整窗 + 地址栏 + 弹窗同框），并在文本里报告弹窗内容；需要给 Burp 授予「屏幕录制」权限（系统设置 → 隐私与安全性 → 录屏与系统录音），截图期间浏览器窗口会在屏幕上短暂出现。mode=\"page\"——无头 Chromium + CDP Page.captureScreenshot，仅页面区域（无地址栏），不需要任何权限、Burp 最小化也能用。",
+                "description", "用 Burp 自带的 Chromium（burpbrowser，与 Burp 内置浏览器同一套引擎/二进制）打开指定 URL 并截取真实渲染的页面 PNG，自动走 Burp 正在运行的代理监听器（页面请求会进入 Burp HTTP 历史）。支持指定请求方法 method（默认 GET；POST/PUT/PATCH/DELETE 等会真实以该方法导航：CDP Fetch 拦截文档请求后以该 method + body + headers 继续，地址栏仍显示该 URL）、请求体 body、Cookie（cookies）和自定义 headers。两种模式：mode=\"window\"（默认）——以可见窗口启动 Chromium（有标签栏和地址栏，和真实浏览器一样），导航后用 macOS 窗口级截图（screencapture -l，经 CoreGraphics 定位窗口）截取整个浏览器窗口，含地址栏/标签栏/页面；若页面弹出 alert/confirm/prompt，会在弹窗出现时把主窗口拉前、等弹窗绘制完成后用 screencapture 对主窗口所在屏幕区域做系统级合成截图（整窗 + 地址栏 + 弹窗同框），并在文本里报告弹窗内容；需要给 Burp 授予「屏幕录制」权限（系统设置 → 隐私与安全性 → 录屏与系统录音），截图期间浏览器窗口会在屏幕上短暂出现。mode=\"page\"——无头 Chromium + CDP Page.captureScreenshot，仅页面区域（无地址栏），不需要任何权限、Burp 最小化也能用。",
                 "inputSchema", Json.obj("type", "object", "properties", props(
                         "url", Json.obj("type", "string", "description", "要打开的 URL（必填，含 http:// 或 https://）"),
                         "mode", Json.obj("type", "string", "enum", Json.arr("window", "page"), "description", "window（默认）：真实可见浏览器窗口截图，含 URL 地址栏/标签栏/弹窗，需要 macOS 屏幕录制权限；page：无头纯页面截图（CDP），无地址栏、无需权限"),
-                        "width", Json.obj("type", "integer", "description", "window 模式=浏览器窗口宽度（默认 1280）；page 模式=视口宽度（默认 1280）"),
-                        "height", Json.obj("type", "integer", "description", "window 模式=浏览器窗口高度（默认 900）；page 模式=视口高度（默认 800）"),
-                        "device_scale_factor", Json.obj("type", "number", "description", "仅 page 模式：设备像素比 0.5–2，默认 2（2x 高清）"),
-                        "full_page", Json.obj("type", "boolean", "description", "仅 page 模式：是否截整页（超出视口的滚动内容），默认 false"),
-                        "headers", Json.obj("description", "额外 HTTP 请求头（对象），如 {\"Authorization\":\"Bearer ...\"}"),
+                        "method", Json.obj("type", "string", "enum", Json.arr("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"), "description", "导航请求方法，默认 GET。POST 等会真实以该方法发起导航（不是 fetch/XHR，地址栏和页面就是该请求的响应）；GET/HEAD 不能带 body"),
+                        "body", Json.obj("description", "请求体（配合 method=POST/PUT/PATCH/DELETE）：字符串原样发送；对象/数组会序列化为 JSON 并自动补 Content-Type: application/json"),
+                        "cookies", Json.obj("description", "随请求发送的 Cookie：\"a=1; b=2\" 字符串、{\"a\":\"1\"} 对象或 [\"a=1\", ...] 列表。会写入浏览器 Cookie 存储（按 url 的域名），导航请求、页面 JS 与后续子请求都会带上"),
+                        "headers", Json.obj("description", "额外 HTTP 请求头：对象 {\"X-Foo\":\"bar\"} 或 [\"X-Foo: bar\"] 列表，如 {\"Authorization\":\"Bearer ...\"}；GET 走 Network.setExtraHTTPHeaders，非 GET 合并进导航请求"),
                         "settle_ms", Json.obj("type", "integer", "description", "load 事件后再等待的毫秒数（让异步 JS 跑完），默认 400"),
                         "timeout_ms", Json.obj("type", "integer", "description", "页面加载超时（毫秒），默认 20000"),
                         "max_width", Json.obj("type", "integer", "description", "输出图片最大宽度（像素），默认 3200（保留 Retina 2x 原生像素，不再缩小；设 0 表示不限制）"),

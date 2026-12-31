@@ -100,6 +100,59 @@ def main():
     err, text, _ = call("burp_browser_screenshot", {"mode": "bogus", "url": "http://127.0.0.1:18999/"})
     check("bad mode -> friendly error", err and "mode" in text, text[:200])
 
+    print("== burp_browser_screenshot: POST / cookies / custom headers ==")
+    err, text, imgs = call("burp_browser_screenshot", {
+        "mode": "page", "url": "http://127.0.0.1:18999/post-echo",
+        "method": "POST", "body": "user=alice&role=admin",
+        "headers": {"Content-Type": "application/x-www-form-urlencoded", "X-BurpShot-Post": "yes"},
+        "cookies": "session=s3cr3t; theme=dark", "label": "post-cookie"})
+    check("POST + body + cookies -> ok with image", (not err) and len(imgs) == 1 and "请求: POST" in text and "body 21 字节" in text, text[:300])
+    check("POST final URL is the posted URL", "最终 URL: http://127.0.0.1:18999/post-echo" in text, text[:400])
+    last = json.loads(urllib.request.urlopen("http://127.0.0.1:18999/last_post", timeout=5).read())
+    hdrs = {k.lower(): v for k, v in (last.get("headers") or {}).items()}
+    check("target received POST method + path", last.get("method") == "POST" and last.get("path") == "/post-echo", last)
+    check("target received exact POST body", last.get("body") == "user=alice&role=admin", last.get("body"))
+    check("custom header sent with POST", hdrs.get("x-burpshot-post") == "yes", hdrs)
+    check("Content-Type sent with POST", hdrs.get("content-type", "").startswith("application/x-www-form-urlencoded"), hdrs)
+    check("cookies sent with POST", "session=s3cr3t" in hdrs.get("cookie", "") and "theme=dark" in hdrs.get("cookie", ""), hdrs.get("cookie"))
+
+    # JSON object body -> serialized JSON + automatic Content-Type: application/json; cookies as object
+    err, text, imgs = call("burp_browser_screenshot", {
+        "mode": "page", "url": "http://127.0.0.1:18999/json-echo",
+        "method": "POST", "body": {"name": "bob", "n": 2}, "cookies": {"token": "tok-json"}})
+    check("JSON object body -> ok", (not err) and len(imgs) == 1, text[:300])
+    last = json.loads(urllib.request.urlopen("http://127.0.0.1:18999/last_post", timeout=5).read())
+    hdrs = {k.lower(): v for k, v in (last.get("headers") or {}).items()}
+    try:
+        parsed_body = json.loads(last.get("body") or "")
+    except Exception:
+        parsed_body = None
+    check("JSON body serialized + Content-Type: application/json", parsed_body == {"name": "bob", "n": 2} and hdrs.get("content-type", "").startswith("application/json"), (last.get("body"), hdrs.get("content-type")))
+    check("object cookies sent with POST", "token=tok-json" in hdrs.get("cookie", ""), hdrs.get("cookie"))
+
+    # GET with cookies (object) and custom headers still works and actually arrives
+    err, text, imgs = call("burp_browser_screenshot", {
+        "mode": "page", "url": "http://127.0.0.1:18999/echo?q=cookie-get",
+        "cookies": {"sid": "get-cookie-1"}, "headers": {"X-BurpShot-Get": "g1"}})
+    check("GET with cookies/headers -> ok", (not err) and len(imgs) == 1 and "请求: GET" in text, text[:300])
+    last = json.loads(urllib.request.urlopen("http://127.0.0.1:18999/last_post", timeout=5).read())
+    hdrs = {k.lower(): v for k, v in (last.get("headers") or {}).items()}
+    check("GET cookie sent", last.get("method") == "GET" and last.get("path") == "/echo" and "sid=get-cookie-1" in hdrs.get("cookie", ""), (last.get("method"), last.get("path"), hdrs.get("cookie")))
+    check("GET custom header sent", hdrs.get("x-burpshot-get") == "g1", hdrs)
+
+    # cookies as list of "name=value"
+    err, text, imgs = call("burp_browser_screenshot", {
+        "mode": "page", "url": "http://127.0.0.1:18999/post-echo",
+        "method": "POST", "body": "x=1", "cookies": ["a=1", "b=2"]})
+    last = json.loads(urllib.request.urlopen("http://127.0.0.1:18999/last_post", timeout=5).read())
+    hdrs = {k.lower(): v for k, v in (last.get("headers") or {}).items()}
+    check("cookies list form sent", (not err) and "a=1" in hdrs.get("cookie", "") and "b=2" in hdrs.get("cookie", ""), hdrs.get("cookie"))
+
+    err, text, _ = call("burp_browser_screenshot", {"mode": "page", "url": "http://127.0.0.1:18999/echo", "method": "GET", "body": "x=1"})
+    check("GET + body -> friendly error", err and "body" in text, text[:200])
+    err, text, _ = call("burp_browser_screenshot", {"mode": "page", "url": "http://127.0.0.1:18999/echo", "method": "TRACE"})
+    check("unsupported method -> friendly error", err and "method" in text, text[:200])
+
     print("== burp_ui click ==")
     raw = "GET /echo?q=click-test HTTP/1.1\r\nHost: 127.0.0.1:18999\r\nConnection: close\r\n\r\n"
     err, text, _ = call("burp_repeater_send", {"tab": "click-test", "raw": raw, "service": {"host": "127.0.0.1", "port": 18999, "secure": False}})

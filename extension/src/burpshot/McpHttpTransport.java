@@ -75,15 +75,22 @@ public final class McpHttpTransport {
             return jsonRpcError(null, -32600, "Invalid JSON-RPC message", 400);
         }
         List<Object> responses = new ArrayList<>();
-        for (Map<String, Object> m : messages) {
-            Map<String, Object> resp;
-            try {
-                resp = rpc.handle(m);
-            } catch (Throwable t) {
-                Object id = m.get("id");
-                resp = id == null ? null : jsonRpcErrorObj(id, -32603, "Internal error: " + t);
+        // Hold the global ops lock across the whole request (reentrant): a JSON-RPC batch runs
+        // atomically and nothing else can interleave between its messages.
+        BurpShotApi.lockOps();
+        try {
+            for (Map<String, Object> m : messages) {
+                Map<String, Object> resp;
+                try {
+                    resp = rpc.handle(m);
+                } catch (Throwable t) {
+                    Object id = m.get("id");
+                    resp = id == null ? null : jsonRpcErrorObj(id, -32603, "Internal error: " + t);
+                }
+                if (resp != null) responses.add(resp);
             }
-            if (resp != null) responses.add(resp);
+        } finally {
+            BurpShotApi.unlockOps();
         }
         if (responses.isEmpty()) return MiniHttpServer.Response.accepted();
         if (!batch) return MiniHttpServer.Response.ok(responses.get(0));

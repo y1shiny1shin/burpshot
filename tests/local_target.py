@@ -8,6 +8,19 @@ from urllib.parse import parse_qs, urlparse
 
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 18999
 
+# Last non-/last_post request seen by the target (method/path/body/headers), for POST/cookie tests.
+LAST_REQUEST = {}
+
+
+def _record(handler, method, path, body=""):
+    LAST_REQUEST.clear()
+    LAST_REQUEST.update({
+        "method": method,
+        "path": path,
+        "body": body,
+        "headers": {k: v for k, v in handler.headers.items()},
+    })
+
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -29,6 +42,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         u = urlparse(self.path)
+        if u.path == "/last_post":
+            self._send(200, json.dumps(LAST_REQUEST, ensure_ascii=False), "application/json; charset=utf-8")
+            return
+        if u.path != "/favicon.ico":
+            _record(self, "GET", u.path)
         qs = parse_qs(u.query, keep_blank_values=True)
         if u.path == "/echo":
             q = qs.get("q", [""])[0]
@@ -81,6 +99,7 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         n = int(self.headers.get("Content-Length", "0") or 0)
         body = self.rfile.read(n).decode("utf-8", "replace") if n else ""
+        _record(self, "POST", u.path, body)
         data = json.dumps({"path": u.path, "body": body, "method": "POST"}, ensure_ascii=False)
         self._send(200, data, "application/json; charset=utf-8")
 
